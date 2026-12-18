@@ -3,6 +3,7 @@
 //!
 //! Todo el procesamiento de video ocurre en la GPU; la CPU solo coordina los fotogramas.
 
+use crate::audio::{AudioMix, RATE};
 use crate::util::Monitor;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +41,8 @@ pub struct RecSettings {
     pub cursor: bool,
     pub monitor: Monitor,
     pub areas: Vec<AreaSpec>,
+    pub audio_desktop: bool,
+    pub audio_mic: bool,
 }
 
 pub struct Recorder {
@@ -165,6 +168,7 @@ struct Sink {
     nv12: Vec<ID3D11Texture2D>,
     writer: IMFSinkWriter,
     stream: u32,
+    astream: Option<u32>,
     out_w: u32,
     out_h: u32,
     ring_idx: usize,
@@ -179,6 +183,7 @@ struct Pipeline {
     desk: ID3D11Texture2D,
     cur: ID3D11Texture2D,
     sinks: Vec<Sink>,
+    audio: Option<AudioMix>,
     mon_rect: RECT,
 }
 
@@ -232,6 +237,7 @@ impl Sink {
         src_h: u32,
         cur: &ID3D11Texture2D,
         a: &AreaSpec,
+        audio: bool,
     ) -> Result<Sink> {
         let reg = a.region.unwrap_or(RECT { left: 0, top: 0, right: src_w as i32, bottom: src_h as i32 });
         let reg_w = ((reg.right - reg.left).max(2)) as u32;
@@ -340,6 +346,33 @@ impl Sink {
         in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
         in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
         step(writer.SetInputMediaType(stream, &in_type, None), "SetInputMediaType NV12")?;
+
+        // Audio: PCM 16 bits estéreo a 48 kHz -> AAC de 192 kbps.
+        let astream = if audio {
+            let ao = MFCreateMediaType()?;
+            ao.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            ao.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            ao.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            ao.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            ao.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            ao.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+            ao.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 1)?;
+            ao.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+            ao.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+            let st = step(writer.AddStream(&ao), "AddStream AAC")?;
+            let ai = MFCreateMediaType()?;
+            ai.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            ai.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            ai.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            ai.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            ai.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            ai.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            ai.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
+            step(writer.SetInputMediaType(st, &ai, None), "SetInputMediaType PCM")?;
+            Some(st)
+        } else {
+            None
+        };
         step(writer.BeginWriting(), "BeginWriting")?;
 
         Ok(Sink {
@@ -350,11 +383,28 @@ impl Sink {
             nv12,
             writer,
             stream,
+            astream,
             out_w: a.out_w,
             out_h: a.out_h,
             ring_idx: 0,
             last_ts: -1,
         })
+    }
+
+    /// Entrega audio PCM ya mezclado al MP4 (se codifica a AAC).
+    unsafe fn push_audio(&self, ts_100ns: i64, dur_100ns: i64, pcm: &[u8]) -> Result<()> {
+        let Some(st) = self.astream else { return Ok(()) };
+        let buffer = MFCreateMemoryBuffer(pcm.len() as u32)?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        buffer.Lock(&mut ptr, None, None)?;
+        std::ptr::copy_nonoverlapping(pcm.as_ptr(), ptr, pcm.len());
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(pcm.len() as u32)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(ts_100ns)?;
+        sample.SetSampleDuration(dur_100ns)?;
+        self.writer.WriteSample(st, &sample)
     }
 
     /// GPU: BGRA (tamaño nativo) -> NV12 (tamaño de salida) y entrega la muestra al MP4.
@@ -440,12 +490,14 @@ impl Pipeline {
         let manager = manager.ok_or_else(|| Error::from(E_FAIL))?;
         manager.ResetDevice(&device, token)?;
 
+        let want_audio = s.audio_desktop || s.audio_mic;
         let mut sinks = Vec::new();
         for a in &s.areas {
-            sinks.push(Sink::new(&device, &ctx, &manager, s.fps, src_w, src_h, &cur, a)?);
+            sinks.push(Sink::new(&device, &ctx, &manager, s.fps, src_w, src_h, &cur, a, want_audio)?);
         }
+        let audio = if want_audio { Some(AudioMix::open(s.audio_desktop, s.audio_mic)?) } else { None };
 
-        Ok(Pipeline { device, ctx, output1, dup, desk, cur, sinks, mon_rect: s.monitor.rect })
+        Ok(Pipeline { device, ctx, output1, dup, desk, cur, sinks, audio, mon_rect: s.monitor.rect })
     }
 
     unsafe fn run(
@@ -476,6 +528,9 @@ impl Pipeline {
                 if pause_started.is_none() {
                     pause_started = Some(Instant::now());
                 }
+                if let Some(au) = self.audio.as_mut() {
+                    au.discard();
+                }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             } else if let Some(p) = pause_started.take() {
@@ -489,6 +544,19 @@ impl Pipeline {
                 let due: i64 = -((wait.as_nanos() / 100) as i64);
                 SetWaitableTimer(timer, &due, 0, None, None, false)?;
                 WaitForSingleObject(timer, 200);
+            }
+
+            // Audio: se pone al día con el reloj de la grabación (sin contar las pausas).
+            if self.audio.is_some() {
+                let el = Instant::now().saturating_duration_since(start) - paused_total;
+                let target = (el.as_nanos() * RATE as u128 / 1_000_000_000) as u64;
+                if let Some((first, pcm)) = self.audio.as_mut().and_then(|au| au.pump(target)) {
+                    let ts = (first as u128 * 10_000_000 / RATE as u128) as i64;
+                    let dur = ((pcm.len() as u128 / 4) * 10_000_000 / RATE as u128) as i64;
+                    for sink in self.sinks.iter() {
+                        sink.push_audio(ts, dur, &pcm)?;
+                    }
+                }
             }
 
             // Cuadro nuevo del escritorio (si lo hay).

@@ -15,7 +15,6 @@ pub const FPS_OPTIONS: [u32; 3] = [24, 30, 60];
 
 /// Bits por píxel por fotograma para cada nivel de calidad.
 pub const QUALITY_BPP: [f64; 4] = [0.05, 0.08, 0.12, 0.20];
-pub const QUALITY_NAMES: [&str; 4] = ["Baja (archivos chicos)", "Media", "Alta", "Máxima"];
 
 pub const COUNTDOWN_OPTIONS: [u32; 4] = [0, 3, 5, 10];
 
@@ -40,6 +39,10 @@ pub struct Config {
     pub countdown: usize,
     /// 0 = pantalla completa, 1 = áreas elegidas con el mouse.
     pub rec_mode: usize,
+    /// Idioma de la interfaz (índice de `lang::LANG_NAMES`).
+    pub lang: usize,
+    pub audio_desktop: bool,
+    pub audio_mic: bool,
     pub folder: String,
     pub cursor: bool,
     pub clipboard: bool,
@@ -61,6 +64,9 @@ impl Default for Config {
             monitor: 0,
             countdown: 0,
             rec_mode: 0,
+            lang: crate::lang::detect(),
+            audio_desktop: true,
+            audio_mic: false,
             folder: default_folder(),
             cursor: true,
             clipboard: false,
@@ -109,6 +115,9 @@ impl Config {
                 "monitor" => set_idx(&mut c.monitor, num, 16),
                 "countdown" => set_idx(&mut c.countdown, num, COUNTDOWN_OPTIONS.len()),
                 "rec_mode" => set_idx(&mut c.rec_mode, num, 2),
+                "lang" => set_idx(&mut c.lang, num, crate::lang::LANG_COUNT),
+                "audio_desktop" => c.audio_desktop = flag,
+                "audio_mic" => c.audio_mic = flag,
                 "folder" if !v.is_empty() => c.folder = v.to_string(),
                 "cursor" => c.cursor = flag,
                 "clipboard" => c.clipboard = flag,
@@ -132,13 +141,16 @@ impl Config {
         }
         let b = |x: bool| if x { 1 } else { 0 };
         let text = format!(
-            "resolution={}\nfps={}\nquality={}\nmonitor={}\ncountdown={}\nrec_mode={}\nfolder={}\ncursor={}\nclipboard={}\nsound={}\nclose_to_tray={}\nstart_hidden={}\nhk_record={}\nhk_pause={}\nhk_shot={}\nhk_region={}\n",
+            "resolution={}\nfps={}\nquality={}\nmonitor={}\ncountdown={}\nrec_mode={}\nlang={}\naudio_desktop={}\naudio_mic={}\nfolder={}\ncursor={}\nclipboard={}\nsound={}\nclose_to_tray={}\nstart_hidden={}\nhk_record={}\nhk_pause={}\nhk_shot={}\nhk_region={}\n",
             self.resolution,
             self.fps,
             self.quality,
             self.monitor,
             self.countdown,
             self.rec_mode,
+            self.lang,
+            b(self.audio_desktop),
+            b(self.audio_mic),
             self.folder,
             b(self.cursor),
             b(self.clipboard),

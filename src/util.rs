@@ -38,14 +38,8 @@ pub fn monitors() -> Vec<Monitor> {
                 if let Ok(desc) = output.GetDesc() {
                     if desc.AttachedToDesktop.as_bool() {
                         let rect = desc.DesktopCoordinates;
-                        let n = list.len() + 1;
                         list.push(Monitor {
-                            label: format!(
-                                "Pantalla {} ({}x{})",
-                                n,
-                                rect.right - rect.left,
-                                rect.bottom - rect.top
-                            ),
+                            label: format!("{}×{}", rect.right - rect.left, rect.bottom - rect.top),
                             rect,
                             adapter: ai,
                             output: oi,
